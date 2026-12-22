@@ -49,3 +49,6 @@ crashlytics-buildid.txt
 # OS
 .DS_Store
 Thumbs.db
+
+# Local docs (not published)
+docs/
