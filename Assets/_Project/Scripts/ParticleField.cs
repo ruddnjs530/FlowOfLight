@@ -7,10 +7,22 @@ using UnityEngine;
 /// 위치 적분은 ParticleSystem이 velocity로 처리하고, 이 스크립트는 매 프레임 velocity와 색/크기만 갱신한다.
 /// </summary>
 [RequireComponent(typeof(ParticleSystem))]
+[DefaultExecutionOrder(-50)] // InteractionInput(-100) 다음, EffectController(0) 이전
 public class ParticleField : MonoBehaviour
 {
     const float Lifetime = 100000f;
     const int PaletteSize = 64;
+    public const int MaxWaves = 4;
+
+    /// <summary>클릭 파동 하나. 반경이 커지며 링이 '이번 프레임에 지나간' 입자에만 한 번 힘을 준다.</summary>
+    struct Wave
+    {
+        public bool active;
+        public Vector2 center;
+        public float radius;     // 이번 프레임 링 반경
+        public float prevRadius; // 지난 프레임 링 반경
+        public float strength;   // 이번 프레임 충격량 (반경이 커질수록 약해짐)
+    }
 
     [Header("References")]
     [SerializeField] InteractionInput input;
@@ -36,6 +48,26 @@ public class ParticleField : MonoBehaviour
     [SerializeField, Tooltip("빠른 이동 시 커서 바깥쪽으로 밀어내는 힘")] float pushStrength = 7f;
     [SerializeField, Tooltip("프레임당 마우스로 더해지는 최대 속도 변화량 (급격한 변화 방지)")] float maxMouseDeltaV = 1.5f;
 
+    [Header("Click Wave (F04)")]
+    [SerializeField, Tooltip("파동 링이 퍼지는 속도 (월드 단위/초). 파동 충격량보다 커야 같은 입자를 두 번 밀지 않는다")]
+    float waveSpeed = 7f;
+    [SerializeField, Tooltip("파동이 사라지는 최대 반경")] float waveMaxRadius = 7f;
+    [SerializeField, Tooltip("링이 지나갈 때 입자에 주는 바깥 방향 속도 (중심 근처 최대, 멀수록 감소)")]
+    float waveImpulse = 4.5f;
+
+    [Header("Hold Gather (F05)")]
+    [SerializeField, Tooltip("응집 시작 시 끌어당기는 범위")] float gatherRadiusMin = 1.6f;
+    [SerializeField, Tooltip("에너지 최대일 때 끌어당기는 범위")] float gatherRadiusMax = 3.4f;
+    [SerializeField, Tooltip("이 반경 안쪽에서는 당기는 힘이 줄어 한 점으로 뭉개지지 않는다")] float coreRadius = 0.6f;
+    [SerializeField, Tooltip("커서를 향해 모여드는 목표 속도")] float gatherSpeed = 3.2f;
+    [SerializeField, Range(0.5f, 10f), Tooltip("목표 속도에 얼마나 빨리 맞춰지는지 (1/초)")] float gatherResponse = 4f;
+    [SerializeField, Tooltip("응집된 입자의 색 (에너지가 쌓인 느낌)")] Color chargedColor = new Color(0.85f, 0.95f, 1f, 1f);
+
+    [Header("Release Burst (F06)")]
+    [SerializeField, Tooltip("응집 범위 대비 확산 범위 배율")] float burstRadiusScale = 1.25f;
+    [SerializeField, Tooltip("확산 시 바깥으로 튕겨 나가는 속도 (maxSpeed로 제한됨)")] float burstImpulse = 7.5f;
+    [SerializeField, Range(0f, 1f), Tooltip("에너지가 거의 없을 때의 최소 확산 세기")] float burstMinStrength = 0.35f;
+
     [Header("Look")]
     [SerializeField, Tooltip("평상시 입자 색상 (청록/파랑/보라)")] Gradient idlePalette = CreateDefaultPalette();
     [SerializeField, Tooltip("빠르게 움직이는(들뜬) 입자의 액센트 색")] Color excitedColor = new Color(1f, 0.88f, 0.62f, 1f);
@@ -49,8 +81,28 @@ public class ParticleField : MonoBehaviour
     ParticleSystem ps;
     ParticleSystem.Particle[] buffer;
     readonly Color[] paletteLut = new Color[PaletteSize];
+    readonly Wave[] waves = new Wave[MaxWaves];
 
     public int ParticleCount => particleCount;
+    public float WaveMaxRadius => waveMaxRadius;
+
+    // EffectController가 같은 프레임에 읽는 확산 정보
+    public bool BurstThisFrame { get; private set; }
+    public Vector2 BurstCenter { get; private set; }
+    public float BurstRadius { get; private set; }
+    public float BurstStrength { get; private set; }
+    /// <summary>현재 응집 범위 (홀드 중이 아니면 0).</summary>
+    public float CurrentGatherRadius { get; private set; }
+
+    /// <summary>파동 링 시각 효과용. fade는 1(시작)→0(소멸).</summary>
+    public bool TryGetWave(int index, out Vector2 center, out float radius, out float fade)
+    {
+        Wave w = waves[index];
+        center = w.center;
+        radius = w.radius;
+        fade = w.active ? Mathf.Clamp01(1f - w.radius / waveMaxRadius) : 0f;
+        return w.active;
+    }
 
     void Awake()
     {
@@ -110,6 +162,7 @@ public class ParticleField : MonoBehaviour
 
     void Update()
     {
+        BurstThisFrame = false;
         float dt = Time.deltaTime;
         if (dt <= 0f || cam == null) return;
 
@@ -135,6 +188,34 @@ public class ParticleField : MonoBehaviour
         float invRadius = 1f / radius;
         float noiseT = t * noiseTimeScale;
 
+        // --- F04: 파동 생성/진행 ---
+        if (mouseActive && input.ShortClickThisFrame) SpawnWave(mousePos);
+        bool anyWave = UpdateWaves(dt);
+
+        // --- F05: 응집 (홀드 중) ---
+        bool holding = mouseActive && input.State == InteractionInput.PressState.Holding;
+        float charge = holding ? Smooth01(input.HoldCharge) : 0f;
+        float gatherRadius = holding ? Mathf.Lerp(gatherRadiusMin, gatherRadiusMax, charge) : 0f;
+        float gatherRadiusSqr = gatherRadius * gatherRadius;
+        float gatherGain = gatherResponse * Mathf.Lerp(0.35f, 1f, charge) * dt;
+        CurrentGatherRadius = gatherRadius;
+        // 홀드 중 빠르게 움직여도 모인 입자가 흩어지지 않도록 밀어내기를 약화
+        float pushScale = holding ? 0.2f : 1f;
+
+        // --- F06: 확산 (홀드 해제 순간 한 번) ---
+        BurstThisFrame = mouseActive && input.HoldReleasedThisFrame;
+        float burstRadius = 0f, burstRadiusSqr = 0f, burstSpeed = 0f;
+        if (BurstThisFrame)
+        {
+            float rc = Smooth01(input.ReleaseCharge);
+            burstRadius = Mathf.Lerp(gatherRadiusMin, gatherRadiusMax, rc) * burstRadiusScale;
+            burstRadiusSqr = burstRadius * burstRadius;
+            burstSpeed = burstImpulse * Mathf.Lerp(burstMinStrength, 1f, rc);
+            BurstCenter = mousePos;
+            BurstRadius = burstRadius;
+            BurstStrength = Mathf.Lerp(burstMinStrength, 1f, rc);
+        }
+
         for (int i = 0; i < count; i++)
         {
             ref ParticleSystem.Particle p = ref buffer[i];
@@ -150,6 +231,12 @@ public class ParticleField : MonoBehaviour
 
             Vector3 v3 = p.velocity;
             Vector2 vel = new Vector2(v3.x, v3.y);
+
+            // 입자마다 고정된 난수 (randomSeed 기반, 상태 저장 없음)
+            uint seed = p.randomSeed;
+            float h1 = Hash01(seed, 0x9E3779B1u);
+            float h2 = Hash01(seed, 0x85EBCA77u);
+            float h3 = Hash01(seed, 0xC2B2AE3Du);
 
             // --- F01: 노이즈 흐름장으로 복귀 ---
             float n = Mathf.PerlinNoise(pos.x * noiseScale + noiseT, pos.y * noiseScale - noiseT * 0.7f);
@@ -168,11 +255,57 @@ public class ParticleField : MonoBehaviour
                     float f = 1f - dist * invRadius;
                     f = f * f * (3f - 2f * f); // smoothstep 감쇠
                     Vector2 dv = mouseVel * (dragStrength * f * dt)
-                               + d * (pushStrength * speedN * f * dt / dist);
+                               + d * (pushStrength * pushScale * speedN * f * dt / dist);
                     // 한 프레임에 너무 큰 변화가 들어가지 않도록 제한
                     float dvSqr = dv.sqrMagnitude;
                     if (dvSqr > maxMouseDeltaV * maxMouseDeltaV) dv *= maxMouseDeltaV / Mathf.Sqrt(dvSqr);
                     vel += dv;
+                }
+            }
+
+            // --- F04: 파동 링이 이번 프레임에 지나간 입자만 바깥으로 한 번 밀기 ---
+            if (anyWave)
+            {
+                for (int w = 0; w < MaxWaves; w++)
+                {
+                    if (!waves[w].active) continue;
+                    Vector2 dw = pos - waves[w].center;
+                    float dwSqr = dw.sqrMagnitude;
+                    float r0 = waves[w].prevRadius, r1 = waves[w].radius;
+                    // 지난 프레임 링 안쪽(이미 맞음) 또는 이번 링 바깥(아직 안 옴)이면 건너뜀
+                    if (dwSqr <= r0 * r0 || dwSqr > r1 * r1) continue;
+                    vel += OutwardDir(dw, dwSqr, h1) * waves[w].strength;
+                }
+            }
+
+            // --- F05: 응집 — 커서를 향한 목표 속도로 점점 맞춘다 ---
+            float energy = 0f;
+            if (holding)
+            {
+                Vector2 toC = mousePos - pos;
+                float dSqr = toC.sqrMagnitude;
+                if (dSqr < gatherRadiusSqr)
+                {
+                    float dist = Mathf.Sqrt(dSqr);
+                    float f = Smooth01(1f - dist / gatherRadius);              // 가까울수록 1
+                    float pull = Mathf.Clamp01((dist - coreRadius * 0.5f) / coreRadius); // 중심부에서는 0
+                    Vector2 desired = dist > 0.0001f ? toC * (gatherSpeed * pull / dist) : Vector2.zero;
+                    float k = 1f - Mathf.Exp(-gatherGain * f);
+                    vel += (desired - vel) * k;
+                    energy = f * charge;
+                }
+            }
+
+            // --- F06: 확산 — 해제 순간 범위 안 입자를 바깥으로 튕김 ---
+            if (BurstThisFrame)
+            {
+                Vector2 db = pos - BurstCenter;
+                float dbSqr = db.sqrMagnitude;
+                if (dbSqr < burstRadiusSqr)
+                {
+                    float f = 1f - Mathf.Sqrt(dbSqr) / burstRadius;
+                    float s = burstSpeed * (0.4f + 0.6f * f) * (0.8f + 0.4f * h3); // 중심일수록 강하게 + 개체 차이
+                    vel = vel * 0.25f + OutwardDir(db, dbSqr, h1) * s;
                 }
             }
 
@@ -181,27 +314,66 @@ public class ParticleField : MonoBehaviour
             if (vSqr > maxSpeedSqr) { vel *= maxSpeed / Mathf.Sqrt(vSqr); vSqr = maxSpeedSqr; }
 
             // --- 색/크기: 기본 흐름보다 빠른 입자일수록 밝고 따뜻한 색 ---
-            uint seed = p.randomSeed;
-            float h1 = Hash01(seed, 0x9E3779B1u);
-            float h2 = Hash01(seed, 0x85EBCA77u);
-            float h3 = Hash01(seed, 0xC2B2AE3Du);
-
             float excess = Mathf.Sqrt(vSqr) - flowSpeed * 1.5f;
             float ex = Mathf.Clamp01(excess / excitedSpeed);
             ex = ex * ex * (3f - 2f * ex);
 
             float twinkle = 1f - twinkleAmount + twinkleAmount * Mathf.Sin(t * twinkleSpeed * (0.6f + h2) + h3 * 6.2832f);
-            Color c = Color.Lerp(paletteLut[(int)(h1 * (PaletteSize - 1))], excitedColor, ex);
-            c.a = Mathf.Clamp01(baseAlpha * twinkle * breath + ex * 0.45f);
+            Color c = Color.Lerp(paletteLut[(int)(h1 * (PaletteSize - 1))], chargedColor, energy * 0.6f);
+            c = Color.Lerp(c, excitedColor, ex);
+            c.a = Mathf.Clamp01(baseAlpha * twinkle * breath + ex * 0.45f + energy * 0.15f);
 
             p.startColor = c;
-            p.startSize = Mathf.Lerp(sizeRange.x, sizeRange.y, h2 * h2) * (1f + ex * excitedSizeBoost);
+            p.startSize = Mathf.Lerp(sizeRange.x, sizeRange.y, h2 * h2) * (1f + ex * excitedSizeBoost + energy * 0.3f);
             p.velocity = new Vector3(vel.x, vel.y, 0f);
             if (wrapped) p.position = new Vector3(pos.x, pos.y, 0f);
             p.remainingLifetime = Lifetime;
         }
 
         ps.SetParticles(buffer, count);
+    }
+
+    void SpawnWave(Vector2 center)
+    {
+        // 빈 슬롯, 없으면 가장 많이 퍼진(오래된) 파동을 교체
+        int slot = 0;
+        float largest = -1f;
+        for (int w = 0; w < MaxWaves; w++)
+        {
+            if (!waves[w].active) { slot = w; break; }
+            if (waves[w].radius > largest) { largest = waves[w].radius; slot = w; }
+        }
+        waves[slot] = new Wave { active = true, center = center, radius = 0f, prevRadius = 0f };
+    }
+
+    bool UpdateWaves(float dt)
+    {
+        bool any = false;
+        for (int w = 0; w < MaxWaves; w++)
+        {
+            if (!waves[w].active) continue;
+            if (waves[w].radius >= waveMaxRadius) { waves[w].active = false; continue; }
+            waves[w].prevRadius = waves[w].radius;
+            waves[w].radius += waveSpeed * dt;
+            float fade = Mathf.Clamp01(1f - waves[w].radius / waveMaxRadius);
+            waves[w].strength = waveImpulse * fade;
+            any = true;
+        }
+        return any;
+    }
+
+    /// <summary>중심에서 바깥 방향 단위 벡터. 거의 중심에 있으면 입자별 고정 난수 방향.</summary>
+    static Vector2 OutwardDir(Vector2 d, float dSqr, float rand01)
+    {
+        if (dSqr > 0.000001f) return d / Mathf.Sqrt(dSqr);
+        float a = rand01 * 6.2832f;
+        return new Vector2(Mathf.Cos(a), Mathf.Sin(a));
+    }
+
+    static float Smooth01(float x)
+    {
+        x = Mathf.Clamp01(x);
+        return x * x * (3f - 2f * x);
     }
 
     void GetBounds(out Vector2 center, out Vector2 half)

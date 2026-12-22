@@ -133,6 +133,9 @@ public static class FlowOfLightSetup
         SetRef(field, "cam", cam);
         SetRef(effects, "input", input);
         SetRef(effects, "trail", trail);
+        SetRef(effects, "field", field);
+        SetRef(effects, "volume", volume);
+        SetRef(effects, "ringMaterial", trailMat);
 
         EditorSceneManager.SaveScene(scene, ScenePath);
         AddSceneToBuildSettings(ScenePath);

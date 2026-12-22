@@ -23,6 +23,8 @@ public class InteractionInput : MonoBehaviour
     [Header("Click / Hold")]
     [SerializeField, Range(0.1f, 1f), Tooltip("이 시간 이상 누르면 홀드(응집) 상태")]
     float holdThreshold = 0.3f;
+    [SerializeField, Range(0.2f, 5f), Tooltip("홀드 시작 후 응집 에너지가 최대(1)까지 차는 시간(초)")]
+    float chargeTime = 1.5f;
 
     /// <summary>커서의 월드 좌표 (z=0 평면).</summary>
     public Vector2 WorldPosition { get; private set; }
@@ -37,11 +39,18 @@ public class InteractionInput : MonoBehaviour
 
     public PressState State { get; private set; }
     public float HoldTime { get; private set; }
-    /// <summary>이번 프레임에 짧은 클릭이 해제됨 (Phase 2: 파동).</summary>
+    /// <summary>이번 프레임에 짧은 클릭이 해제됨 → 파동(F04).</summary>
     public bool ShortClickThisFrame { get; private set; }
-    /// <summary>이번 프레임에 홀드가 해제됨 (Phase 2: 확산).</summary>
+    /// <summary>이번 프레임에 홀드가 해제됨 → 확산(F06).</summary>
     public bool HoldReleasedThisFrame { get; private set; }
+    /// <summary>홀드 해제 순간의 응집 에너지 0~1 (확산 세기).</summary>
+    public float ReleaseCharge { get; private set; }
     public float HoldThreshold => holdThreshold;
+
+    /// <summary>응집 에너지 0~1. 홀드 상태에서 chargeTime 동안 선형으로 증가, 그 외에는 0.</summary>
+    public float HoldCharge => State == PressState.Holding
+        ? Mathf.Clamp01((HoldTime - holdThreshold) / chargeTime)
+        : 0f;
 
     Vector2 prevWorldPos;
     Vector2 velocitySmoothRef;
@@ -134,7 +143,11 @@ public class InteractionInput : MonoBehaviour
 
         // 버튼 해제: 짧은 클릭과 홀드 해제는 상호 배타적으로 하나만 발생한다.
         if (State == PressState.Pressing) ShortClickThisFrame = true;
-        else HoldReleasedThisFrame = true;
+        else
+        {
+            ReleaseCharge = HoldCharge; // State를 None으로 바꾸기 전에 읽어야 한다
+            HoldReleasedThisFrame = true;
+        }
         State = PressState.None;
         HoldTime = 0f;
     }
