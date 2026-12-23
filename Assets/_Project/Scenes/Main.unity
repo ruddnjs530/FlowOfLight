@@ -243,7 +243,7 @@ MonoBehaviour:
   input: {fileID: 673122150}
   cam: {fileID: 829644938}
   particleCount: 2000
-  sizeRange: {x: 0.05, y: 0.16}
+  sizeRange: {x: 0.07, y: 0.16}
   wrapMargin: 0.4
   flowSpeed: 0.35
   noiseScale: 0.16
@@ -287,8 +287,8 @@ MonoBehaviour:
     m_NumColorKeys: 3
     m_NumAlphaKeys: 2
   excitedColor: {r: 1, g: 0.88, b: 0.62, a: 1}
-  baseAlpha: 0.55
-  twinkleAmount: 0.45
+  baseAlpha: 0.8
+  twinkleAmount: 0.25
   twinkleSpeed: 1.2
   breathAmount: 0.15
   excitedSpeed: 3.5

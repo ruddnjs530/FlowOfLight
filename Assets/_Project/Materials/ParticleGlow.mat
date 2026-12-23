@@ -28,7 +28,7 @@ Material:
     m_Floats:
     - _Intensity: 2.2
     - _Radial: 1
-    - _Softness: 1.8
+    - _Softness: 0.8
     m_Colors:
     - _Color: {r: 1, g: 1, b: 1, a: 1}
   m_BuildTextureStacks: []
