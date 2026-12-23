@@ -13,6 +13,8 @@ public class ParticleField : MonoBehaviour
     const float Lifetime = 100000f;
     const int PaletteSize = 64;
     public const int MaxWaves = 4;
+    const int GridX = 16, GridY = 9;   // 밀도 격자 (화면 전체를 나눈 칸 수)
+    const float NoiseEps = 0.05f;      // 노이즈 기울기를 재는 간격
 
     /// <summary>클릭 파동 하나. 반경이 커지며 링이 '이번 프레임에 지나간' 입자에만 한 번 힘을 준다.</summary>
     struct Wave
@@ -40,6 +42,10 @@ public class ParticleField : MonoBehaviour
     [SerializeField, Tooltip("화면 전체의 완만한 흐름 방향")] Vector2 globalDrift = new Vector2(0.06f, 0.015f);
     [SerializeField, Range(0.1f, 5f), Tooltip("교란된 입자가 기본 흐름으로 돌아가는 속도 (1/초)")] float returnRate = 1.1f;
     [SerializeField, Tooltip("입자 최대 속도 (과도한 이동 방지)")] float maxSpeed = 9f;
+
+    [Header("Even Spread (뭉친 입자를 고르게 되돌림)")]
+    [SerializeField, Range(0f, 3f), Tooltip("붐비는 곳에서 한산한 곳으로 밀어 주는 세기. 0이면 끔")] float spreadStrength = 1.2f;
+    [SerializeField, Range(0f, 3f), Tooltip("흩어지는 속도의 상한")] float spreadMaxSpeed = 1.2f;
 
     [Header("Mouse Move Reaction (F02/F03)")]
     [SerializeField, Tooltip("느리게 움직일 때 영향 반경")] float radiusSlow = 1.3f;
@@ -82,6 +88,10 @@ public class ParticleField : MonoBehaviour
     ParticleSystem.Particle[] buffer;
     readonly Color[] paletteLut = new Color[PaletteSize];
     readonly Wave[] waves = new Wave[MaxWaves];
+    readonly float[] density = new float[GridX * GridY];
+    readonly Vector2[] spreadField = new Vector2[GridX * GridY];
+    float spreadWeight = 1f; // 홀드 중에는 0으로 줄여 응집을 방해하지 않는다
+    float curlScale = 1f;
 
     public int ParticleCount => particleCount;
     public float WaveMaxRadius => waveMaxRadius;
@@ -111,6 +121,7 @@ public class ParticleField : MonoBehaviour
         ConfigureSystem();
         buffer = new ParticleSystem.Particle[particleCount];
         BuildPaletteLut();
+        curlScale = ComputeCurlScale();
     }
 
     void OnValidate()
@@ -202,6 +213,12 @@ public class ParticleField : MonoBehaviour
         // 홀드 중 빠르게 움직여도 모인 입자가 흩어지지 않도록 밀어내기를 약화
         float pushScale = holding ? 0.2f : 1f;
 
+        // --- 고른 분포로 복귀: 칸별 밀도를 세어 한산한 쪽을 향하는 속도를 만든다 ---
+        spreadWeight = Mathf.MoveTowards(spreadWeight, holding ? 0f : 1f, dt / (holding ? 0.3f : 1f));
+        bool spreading = spreadWeight > 0f && spreadStrength > 0f;
+        float cellsPerX = GridX / spanX, cellsPerY = GridY / spanY;
+        if (spreading) BuildSpreadField(count, minX, minY, cellsPerX, cellsPerY);
+
         // --- F06: 확산 (홀드 해제 순간 한 번) ---
         BurstThisFrame = mouseActive && input.HoldReleasedThisFrame;
         float burstRadius = 0f, burstRadiusSqr = 0f, burstSpeed = 0f;
@@ -239,9 +256,11 @@ public class ParticleField : MonoBehaviour
             float h3 = Hash01(seed, 0xC2B2AE3Du);
 
             // --- F01: 노이즈 흐름장으로 복귀 ---
-            float n = Mathf.PerlinNoise(pos.x * noiseScale + noiseT, pos.y * noiseScale - noiseT * 0.7f);
-            float angle = n * Mathf.PI * 4f;
-            Vector2 flow = new Vector2(Mathf.Cos(angle), Mathf.Sin(angle)) * flowSpeed + globalDrift;
+            // 노이즈 기울기를 90도 돌린 방향(curl)으로 흐른다 → 한곳으로 모여드는 지점이 생기지 않는다
+            Vector2 flow = NoiseCurl(pos.x * noiseScale + noiseT, pos.y * noiseScale - noiseT * 0.7f)
+                         * (curlScale * flowSpeed) + globalDrift;
+            if (spreading)
+                flow += SampleSpread((pos.x - minX) * cellsPerX, (pos.y - minY) * cellsPerY) * spreadWeight;
             vel += (flow - vel) * returnLerp;
 
             // --- F02/F03: 마우스 이동 반응 ---
@@ -331,6 +350,76 @@ public class ParticleField : MonoBehaviour
         }
 
         ps.SetParticles(buffer, count);
+    }
+
+    /// <summary>노이즈를 높이 지도로 보고 등고선을 따라가는 방향.</summary>
+    static Vector2 NoiseCurl(float x, float y)
+    {
+        float n = Mathf.PerlinNoise(x, y);
+        float dx = Mathf.PerlinNoise(x + NoiseEps, y) - n;
+        float dy = Mathf.PerlinNoise(x, y + NoiseEps) - n;
+        return new Vector2(dy, -dx);
+    }
+
+    /// <summary>curl의 평균 크기를 1로 맞추는 배율. flowSpeed가 평균 흐름 속도가 되도록 한다.</summary>
+    static float ComputeCurlScale()
+    {
+        const int Samples = 32;
+        float sum = 0f;
+        for (int y = 0; y < Samples; y++)
+            for (int x = 0; x < Samples; x++)
+                sum += NoiseCurl(x * 0.37f, y * 0.37f).magnitude;
+        return Samples * Samples / Mathf.Max(sum, 0.0001f);
+    }
+
+    /// <summary>격자에 입자 밀도(평균 = 1)를 쌓고, 칸마다 밀도가 낮은 쪽을 향하는 속도를 구한다.</summary>
+    void BuildSpreadField(int count, float minX, float minY, float cellsPerX, float cellsPerY)
+    {
+        System.Array.Clear(density, 0, density.Length);
+        float weight = density.Length / (float)Mathf.Max(count, 1);
+        for (int i = 0; i < count; i++)
+        {
+            Vector3 p = buffer[i].position;
+            GridCell((p.x - minX) * cellsPerX, (p.y - minY) * cellsPerY,
+                out int i00, out int i10, out int i01, out int i11, out float fx, out float fy);
+            density[i00] += (1f - fx) * (1f - fy) * weight;
+            density[i10] += fx * (1f - fy) * weight;
+            density[i01] += (1f - fx) * fy * weight;
+            density[i11] += fx * fy * weight;
+        }
+
+        for (int y = 0; y < GridY; y++)
+        {
+            int up = (y + 1) % GridY * GridX, down = (y + GridY - 1) % GridY * GridX;
+            for (int x = 0; x < GridX; x++)
+            {
+                int right = (x + 1) % GridX, left = (x + GridX - 1) % GridX;
+                float gx = (density[y * GridX + right] - density[y * GridX + left]) * 0.5f * cellsPerX;
+                float gy = (density[up + x] - density[down + x]) * 0.5f * cellsPerY;
+                spreadField[y * GridX + x] =
+                    Vector2.ClampMagnitude(new Vector2(-gx, -gy) * spreadStrength, spreadMaxSpeed);
+            }
+        }
+    }
+
+    Vector2 SampleSpread(float gx, float gy)
+    {
+        GridCell(gx, gy, out int i00, out int i10, out int i01, out int i11, out float fx, out float fy);
+        return (spreadField[i00] * (1f - fx) + spreadField[i10] * fx) * (1f - fy)
+             + (spreadField[i01] * (1f - fx) + spreadField[i11] * fx) * fy;
+    }
+
+    /// <summary>주변 네 칸의 번호와 보간 비율. 화면 wrap과 같이 양 끝이 이어진다.</summary>
+    static void GridCell(float gx, float gy, out int i00, out int i10, out int i01, out int i11, out float fx, out float fy)
+    {
+        gx -= 0.5f; gy -= 0.5f; // 칸의 중심 기준
+        int x0 = Mathf.FloorToInt(gx), y0 = Mathf.FloorToInt(gy);
+        fx = gx - x0; fy = gy - y0;
+        x0 = (x0 % GridX + GridX) % GridX;
+        y0 = (y0 % GridY + GridY) % GridY;
+        int x1 = (x0 + 1) % GridX, y1 = (y0 + 1) % GridY;
+        i00 = y0 * GridX + x0; i10 = y0 * GridX + x1;
+        i01 = y1 * GridX + x0; i11 = y1 * GridX + x1;
     }
 
     void SpawnWave(Vector2 center)
