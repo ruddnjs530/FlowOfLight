@@ -25,12 +25,18 @@ Material:
     m_TexEnvs: []
     m_Ints: []
     m_Floats:
+    - _BokehCount: 26
+    - _BokehSize: 2.1
+    - _BokehSpeed: 0.25
+    - _BokehStrength: 0.4
     - _HalfHeight: 5
     - _RippleScale: 0.7
     - _RippleSpeed: 0.15
     - _RippleStrength: 0.35
     - _RippleStretch: 2.5
     m_Colors:
+    - _BokehAccent: {r: 0.34, g: 0.24, b: 0.62, a: 1}
+    - _BokehColor: {r: 0.1, g: 0.45, b: 0.62, a: 1}
     - _BottomColor: {r: 0.01, g: 0.028, b: 0.08, a: 1}
     - _RippleColor: {r: 0.12, g: 0.42, b: 0.58, a: 1}
     - _TopColor: {r: 0.03, g: 0.115, b: 0.23, a: 1}
