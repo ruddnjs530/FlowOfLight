@@ -10,6 +10,7 @@ using UnityEngine;
 [DefaultExecutionOrder(-50)] // InteractionInput(-100) 다음, EffectController(0) 이전
 public class ParticleField : MonoBehaviour
 {
+    static readonly int ColorId = Shader.PropertyToID("_Color");
     const float Lifetime = 100000f;
     const int PaletteSize = 64;
     public const int MaxWaves = 4;
@@ -24,6 +25,15 @@ public class ParticleField : MonoBehaviour
         public float radius;     // 이번 프레임 링 반경
         public float prevRadius; // 지난 프레임 링 반경
         public float strength;   // 이번 프레임 충격량 (반경이 커질수록 약해짐)
+    }
+
+    /// <summary>입자를 빛나게 하는 링 하나 (클릭 파동과 확산 링 공용).</summary>
+    struct GlowFront
+    {
+        public Vector2 center;
+        public float inner;  // 지난 프레임 링 반경
+        public float outer;  // 이번 프레임 링 반경
+        public float amount; // 링에 닿은 입자의 발광량 (0~1)
     }
 
     [Header("References")]
@@ -73,6 +83,17 @@ public class ParticleField : MonoBehaviour
     [SerializeField, Tooltip("응집 범위 대비 확산 범위 배율")] float burstRadiusScale = 1.25f;
     [SerializeField, Tooltip("확산 시 바깥으로 튕겨 나가는 속도 (maxSpeed로 제한됨)")] float burstImpulse = 7.5f;
     [SerializeField, Range(0f, 1f), Tooltip("에너지가 거의 없을 때의 최소 확산 세기")] float burstMinStrength = 0.35f;
+    [SerializeField, Range(0.2f, 3f), Tooltip("확산 링이 끝까지 퍼지는 시간(초)")] float burstRingDuration = 0.8f;
+    [SerializeField, Tooltip("확산 범위 대비 링 최종 반경 배율")] float burstRingScale = 2f;
+
+    [Header("Wave Glow (V03: 링에 닿은 입자가 차례로 발광)")]
+    [SerializeField, Tooltip("발광 색 (청백색)")] Color waveGlowColor = new Color(0.72f, 0.95f, 1f, 1f);
+    [SerializeField, Range(0f, 1f), Tooltip("0이면 입자 고유의 색으로, 1이면 모두 청백색으로 빛난다")] float waveGlowTint = 0.6f;
+    [SerializeField, Range(0f, 6f), Tooltip("발광 시 더해지는 밝기. 1이 평소 입자의 최대 밝기이며, 1을 넘으면 Bloom으로 번진다")] float waveGlowPower = 2.5f;
+    [SerializeField, Range(0f, 1f), Tooltip("확산 링의 발광 비율. 입자가 모인 곳이라 파동보다 약하게 해 백색화를 막는다")] float burstGlowScale = 0.6f;
+    [SerializeField, Range(0f, 2f), Tooltip("발광 시 크기 증가율")] float waveGlowSizeBoost = 0.7f;
+    [SerializeField, Range(0.1f, 4f), Tooltip("원래 색과 밝기로 거의 돌아오는 데 걸리는 시간(초)")] float waveGlowFadeTime = 1.2f;
+    [SerializeField, Range(0.05f, 1.5f), Tooltip("링이 닿기 직전 서서히 밝아지는 거리")] float waveGlowLead = 0.4f;
 
     [Header("Look")]
     [SerializeField, Tooltip("평상시 입자 색상 (청록/파랑/보라)")] Gradient idlePalette = CreateDefaultPalette();
@@ -86,6 +107,9 @@ public class ParticleField : MonoBehaviour
 
     ParticleSystem ps;
     ParticleSystem.Particle[] buffer;
+    ParticleSystemRenderer psRenderer;
+    MaterialPropertyBlock mpb;
+    float brightnessScale = -1f; // 현재 렌더러에 적용된 밝기 배율
     readonly Color[] paletteLut = new Color[PaletteSize];
     readonly Wave[] waves = new Wave[MaxWaves];
     readonly float[] density = new float[GridX * GridY];
@@ -93,13 +117,23 @@ public class ParticleField : MonoBehaviour
     float spreadWeight = 1f; // 홀드 중에는 0으로 줄여 응집을 방해하지 않는다
     float curlScale = 1f;
 
+    // 입자는 죽지 않으므로 배열 순서가 유지된다 → 번호로 입자별 상태를 기억할 수 있다
+    float[] glow;     // 링이 남긴 발광 (0~1, 시간이 지나면 0으로)
+    float[] waveTint; // 파동으로 빨라진 입자가 금색 대신 청백색을 띠는 정도 (0~1)
+    readonly GlowFront[] fronts = new GlowFront[MaxWaves + 1]; // 파동 + 확산 링
+    int frontCount;
+
+    float burstRingAge = -1f; // 음수면 확산 링 없음
+    float burstRingRadius;
+
     public int ParticleCount => particleCount;
     public float WaveMaxRadius => waveMaxRadius;
 
+    Vector2 burstCenter;
+    float burstRadius;
+
     // EffectController가 같은 프레임에 읽는 확산 정보
     public bool BurstThisFrame { get; private set; }
-    public Vector2 BurstCenter { get; private set; }
-    public float BurstRadius { get; private set; }
     public float BurstStrength { get; private set; }
     /// <summary>현재 응집 범위 (홀드 중이 아니면 0).</summary>
     public float CurrentGatherRadius { get; private set; }
@@ -114,12 +148,25 @@ public class ParticleField : MonoBehaviour
         return w.active;
     }
 
+    /// <summary>확산 링 시각 효과용. fade는 1(시작)→0(소멸).</summary>
+    public bool TryGetBurstRing(out Vector2 center, out float radius, out float fade)
+    {
+        center = burstCenter;
+        radius = burstRingRadius;
+        fade = burstRingAge >= 0f ? 1f - burstRingAge / burstRingDuration : 0f;
+        return burstRingAge >= 0f;
+    }
+
     void Awake()
     {
         ps = GetComponent<ParticleSystem>();
+        psRenderer = GetComponent<ParticleSystemRenderer>();
+        mpb = new MaterialPropertyBlock();
         if (cam == null) cam = Camera.main;
         ConfigureSystem();
         buffer = new ParticleSystem.Particle[particleCount];
+        glow = new float[particleCount];
+        waveTint = new float[particleCount];
         BuildPaletteLut();
         curlScale = ComputeCurlScale();
     }
@@ -156,6 +203,8 @@ public class ParticleField : MonoBehaviour
     void SpawnAll()
     {
         ps.Clear();
+        System.Array.Clear(glow, 0, glow.Length);
+        System.Array.Clear(waveTint, 0, waveTint.Length);
         GetBounds(out Vector2 center, out Vector2 half);
         var ep = new ParticleSystem.EmitParams();
         for (int i = 0; i < particleCount; i++)
@@ -221,17 +270,24 @@ public class ParticleField : MonoBehaviour
 
         // --- F06: 확산 (홀드 해제 순간 한 번) ---
         BurstThisFrame = mouseActive && input.HoldReleasedThisFrame;
-        float burstRadius = 0f, burstRadiusSqr = 0f, burstSpeed = 0f;
+        float burstRadiusSqr = 0f, burstSpeed = 0f;
         if (BurstThisFrame)
         {
             float rc = Smooth01(input.ReleaseCharge);
             burstRadius = Mathf.Lerp(gatherRadiusMin, gatherRadiusMax, rc) * burstRadiusScale;
             burstRadiusSqr = burstRadius * burstRadius;
             burstSpeed = burstImpulse * Mathf.Lerp(burstMinStrength, 1f, rc);
-            BurstCenter = mousePos;
-            BurstRadius = burstRadius;
+            burstCenter = mousePos;
             BurstStrength = Mathf.Lerp(burstMinStrength, 1f, rc);
+            burstRingAge = 0f;
+            burstRingRadius = 0f;
         }
+
+        // --- V03: 이번 프레임에 입자를 빛나게 할 링 모으기 ---
+        CollectGlowFronts(dt);
+        ApplyBrightnessScale(1f + waveGlowPower);
+        float invBrightness = 1f / brightnessScale;
+        float glowDecay = Mathf.Exp(-3f / waveGlowFadeTime * dt); // waveGlowFadeTime 뒤 약 5%만 남는다
 
         for (int i = 0; i < count; i++)
         {
@@ -279,6 +335,8 @@ public class ParticleField : MonoBehaviour
                     float dvSqr = dv.sqrMagnitude;
                     if (dvSqr > maxMouseDeltaV * maxMouseDeltaV) dv *= maxMouseDeltaV / Mathf.Sqrt(dvSqr);
                     vel += dv;
+                    // 빠르게 휘저으면 다시 금색 액센트를 띤다
+                    if (waveTint[i] > 0f) waveTint[i] = Mathf.Max(0f, waveTint[i] - dv.magnitude * speedN);
                 }
             }
 
@@ -318,13 +376,14 @@ public class ParticleField : MonoBehaviour
             // --- F06: 확산 — 해제 순간 범위 안 입자를 바깥으로 튕김 ---
             if (BurstThisFrame)
             {
-                Vector2 db = pos - BurstCenter;
+                Vector2 db = pos - burstCenter;
                 float dbSqr = db.sqrMagnitude;
                 if (dbSqr < burstRadiusSqr)
                 {
                     float f = 1f - Mathf.Sqrt(dbSqr) / burstRadius;
                     float s = burstSpeed * (0.4f + 0.6f * f) * (0.8f + 0.4f * h3); // 중심일수록 강하게 + 개체 차이
                     vel = vel * 0.25f + OutwardDir(db, dbSqr, h1) * s;
+                    waveTint[i] = 1f;
                 }
             }
 
@@ -332,18 +391,34 @@ public class ParticleField : MonoBehaviour
             float vSqr = vel.sqrMagnitude;
             if (vSqr > maxSpeedSqr) { vel *= maxSpeed / Mathf.Sqrt(vSqr); vSqr = maxSpeedSqr; }
 
-            // --- 색/크기: 기본 흐름보다 빠른 입자일수록 밝고 따뜻한 색 ---
+            // --- V03: 링에 닿은 입자 발광 ---
+            float g = glow[i] * glowDecay;
+            for (int k = 0; k < frontCount; k++)
+            {
+                float hit = FrontGlow(in fronts[k], pos);
+                if (hit > g) g = hit;
+            }
+            if (g < 0.001f) g = 0f;
+            glow[i] = g;
+
+            // --- 색/크기: 기본 흐름보다 빠른 입자일수록 밝게. 마우스로 빨라지면 금색, 파동으로 빨라지면 청백색 ---
             float excess = Mathf.Sqrt(vSqr) - flowSpeed * 1.5f;
             float ex = Mathf.Clamp01(excess / excitedSpeed);
             ex = ex * ex * (3f - 2f * ex);
 
             float twinkle = 1f - twinkleAmount + twinkleAmount * Mathf.Sin(t * twinkleSpeed * (0.6f + h2) + h3 * 6.2832f);
             Color c = Color.Lerp(paletteLut[(int)(h1 * (PaletteSize - 1))], chargedColor, energy * 0.6f);
-            c = Color.Lerp(c, excitedColor, ex);
-            c.a = Mathf.Clamp01(baseAlpha * twinkle * breath + ex * 0.45f + energy * 0.15f);
+            // 느려져 액센트가 사라진 뒤에 되돌리므로 색이 튀지 않는다
+            float tint = ex > 0f || g > 0f ? Mathf.Max(waveTint[i], g) : 0f;
+            waveTint[i] = tint;
+            Color glowColor = Color.Lerp(paletteLut[(int)(h1 * (PaletteSize - 1))], waveGlowColor, waveGlowTint);
+            c = Color.Lerp(c, Color.Lerp(excitedColor, glowColor, tint), ex);
+            c = Color.Lerp(c, glowColor, g);
+            float brightness = Mathf.Clamp01(baseAlpha * twinkle * breath + ex * 0.45f + energy * 0.15f) + g * waveGlowPower;
+            c.a = brightness * invBrightness; // 렌더러에서 다시 brightnessScale이 곱해진다
 
             p.startColor = c;
-            p.startSize = Mathf.Lerp(sizeRange.x, sizeRange.y, h2 * h2) * (1f + ex * excitedSizeBoost + energy * 0.3f);
+            p.startSize = Mathf.Lerp(sizeRange.x, sizeRange.y, h2 * h2) * (1f + Mathf.Max(ex * excitedSizeBoost, g * waveGlowSizeBoost) + energy * 0.3f);
             p.velocity = new Vector3(vel.x, vel.y, 0f);
             if (wrapped) p.position = new Vector3(pos.x, pos.y, 0f);
             p.remainingLifetime = Lifetime;
@@ -449,6 +524,55 @@ public class ParticleField : MonoBehaviour
             any = true;
         }
         return any;
+    }
+
+    /// <summary>
+    /// 입자 색은 1까지만 저장되므로, 렌더러에서 배율을 곱하고 입자 알파는 그만큼 나눈다.
+    /// 평소 밝기는 그대로이고 발광할 때만 1보다 밝아질 수 있다.
+    /// </summary>
+    void ApplyBrightnessScale(float scale)
+    {
+        if (Mathf.Approximately(scale, brightnessScale)) return;
+        brightnessScale = scale;
+        Color c = psRenderer.sharedMaterial.GetColor(ColorId);
+        psRenderer.GetPropertyBlock(mpb);
+        mpb.SetColor(ColorId, new Color(c.r * scale, c.g * scale, c.b * scale, c.a));
+        psRenderer.SetPropertyBlock(mpb);
+    }
+
+    /// <summary>확산 링을 진행시키고, 활성 파동과 확산 링을 발광 목록에 모은다.</summary>
+    void CollectGlowFronts(float dt)
+    {
+        frontCount = 0;
+        for (int w = 0; w < MaxWaves; w++)
+        {
+            if (!waves[w].active) continue;
+            // 제곱근: 미는 힘보다 천천히 약해져 바깥쪽 입자도 눈에 띄게 빛난다
+            float amount = Mathf.Sqrt(Mathf.Clamp01(1f - waves[w].radius / waveMaxRadius));
+            fronts[frontCount++] = new GlowFront
+            { center = waves[w].center, inner = waves[w].prevRadius, outer = waves[w].radius, amount = amount };
+        }
+
+        if (burstRingAge < 0f) return;
+        burstRingAge += dt;
+        float t = burstRingAge / burstRingDuration;
+        if (t >= 1f) { burstRingAge = -1f; return; }
+
+        float prev = burstRingRadius;
+        float ease = 1f - (1f - t) * (1f - t) * (1f - t); // easeOutCubic: 처음 빠르게, 끝에서 느리게
+        burstRingRadius = burstRadius * Mathf.Lerp(0.3f, burstRingScale, ease);
+        fronts[frontCount++] = new GlowFront
+        { center = burstCenter, inner = prev, outer = burstRingRadius, amount = burstGlowScale * BurstStrength * Mathf.Sqrt(1f - t) };
+    }
+
+    /// <summary>링이 이번 프레임에 지나간 입자는 amount, 바로 앞 입자는 거리에 따라 그보다 약하게, 나머지는 0.</summary>
+    float FrontGlow(in GlowFront front, Vector2 pos)
+    {
+        float dSqr = (pos - front.center).sqrMagnitude;
+        float reach = front.outer + waveGlowLead;
+        if (dSqr > reach * reach || dSqr < front.inner * front.inner) return 0f;
+        if (dSqr <= front.outer * front.outer) return front.amount;
+        return front.amount * Smooth01((reach - Mathf.Sqrt(dSqr)) / waveGlowLead);
     }
 
     /// <summary>중심에서 바깥 방향 단위 벡터. 거의 중심에 있으면 입자별 고정 난수 방향.</summary>

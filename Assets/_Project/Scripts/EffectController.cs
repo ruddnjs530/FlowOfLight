@@ -37,9 +37,7 @@ public class EffectController : MonoBehaviour
     [SerializeField, Tooltip("파동 끝날 때 링 두께")] float waveRingWidthEnd = 0.45f;
 
     [Header("Burst Ring (F06)")]
-    [SerializeField, ColorUsage(false, true)] Color burstRingColor = new Color(1f, 0.85f, 0.6f) * 2.2f;
-    [SerializeField, Range(0.2f, 2f), Tooltip("확산 링 지속 시간(초)")] float burstRingDuration = 0.8f;
-    [SerializeField, Tooltip("확산 범위 대비 링 최종 반경 배율")] float burstRingScale = 2f;
+    [SerializeField, ColorUsage(false, true)] Color releaseRingColor = new Color(0.65f, 0.93f, 1f) * 2.2f;
     [SerializeField] float burstRingWidth = 0.35f;
 
     [Header("Bloom (F05/F06)")]
@@ -53,10 +51,6 @@ public class EffectController : MonoBehaviour
     LineRenderer burstRing;
     Vector3[] unitCircle;
     Vector3[] ringPoints;
-
-    float burstAge = -1f;
-    Vector2 burstCenter;
-    float burstRadius, burstStrength;
 
     Bloom bloom;
     VolumeProfile runtimeProfile;
@@ -130,7 +124,7 @@ public class EffectController : MonoBehaviour
         float dt = Time.deltaTime;
         UpdateTrail();
         UpdateWaveRings();
-        UpdateBurstRing(dt);
+        UpdateBurstRing();
         UpdateBloom(dt);
     }
 
@@ -180,27 +174,18 @@ public class EffectController : MonoBehaviour
         }
     }
 
-    void UpdateBurstRing(float dt)
+    void UpdateBurstRing()
     {
-        if (field != null && field.BurstThisFrame)
+        if (field == null) return;
+        if (field.BurstThisFrame) burstFlash = Mathf.Max(burstFlash, field.BurstStrength);
+
+        // 반경은 ParticleField가 계산한다 → 그려지는 링과 입자가 빛나는 위치가 일치한다
+        if (!field.TryGetBurstRing(out Vector2 center, out float radius, out float fade))
         {
-            burstAge = 0f;
-            burstCenter = field.BurstCenter;
-            burstRadius = field.BurstRadius;
-            burstStrength = field.BurstStrength;
-            burstFlash = Mathf.Max(burstFlash, burstStrength);
+            burstRing.enabled = false;
+            return;
         }
-
-        if (burstAge < 0f) { burstRing.enabled = false; return; }
-
-        burstAge += dt;
-        float t = burstAge / burstRingDuration;
-        if (t >= 1f) { burstAge = -1f; burstRing.enabled = false; return; }
-
-        float ease = 1f - (1f - t) * (1f - t) * (1f - t); // easeOutCubic: 처음 빠르게, 끝에서 느리게
-        float radius = burstRadius * Mathf.Lerp(0.3f, burstRingScale, ease);
-        float alpha = (1f - t) * (1f - t) * burstStrength;
-        DrawRing(burstRing, burstCenter, radius, burstRingWidth * (1f + t), burstRingColor, alpha);
+        DrawRing(burstRing, center, radius, burstRingWidth * (2f - fade), releaseRingColor, fade * fade * field.BurstStrength);
     }
 
     void DrawRing(LineRenderer lr, Vector2 center, float radius, float width, Color hdrColor, float alpha)
