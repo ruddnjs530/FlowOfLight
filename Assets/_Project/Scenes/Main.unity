@@ -243,9 +243,9 @@ MonoBehaviour:
   input: {fileID: 673122150}
   cam: {fileID: 829644938}
   particleCount: 2000
-  sizeRange: {x: 0.07, y: 0.16}
+  sizeRange: {x: 0.055, y: 0.21}
   wrapMargin: 0.4
-  flowSpeed: 0.35
+  flowSpeed: 0.2
   noiseScale: 0.16
   noiseTimeScale: 0.04
   globalDrift: {x: 0.06, y: 0.015}

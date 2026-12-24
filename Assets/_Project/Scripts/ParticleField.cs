@@ -42,16 +42,20 @@ public class ParticleField : MonoBehaviour
 
     [Header("Population (Play 시작 시 적용)")]
     [SerializeField, Range(200, 10000)] int particleCount = 2000;
-    [SerializeField, Tooltip("입자 크기 범위 (월드 단위)")] Vector2 sizeRange = new Vector2(0.05f, 0.16f);
+    [SerializeField, Tooltip("입자 크기 범위 (월드 단위)")] Vector2 sizeRange = new Vector2(0.055f, 0.21f);
     [SerializeField, Tooltip("화면 경계 바깥 여유. 이 범위를 넘으면 반대편으로 이동")] float wrapMargin = 0.4f;
 
     [Header("Idle Flow (F01)")]
-    [SerializeField, Tooltip("기본 흐름 속도")] float flowSpeed = 0.35f;
+    [SerializeField, Tooltip("기본 흐름 속도")] float flowSpeed = 0.2f;
     [SerializeField, Tooltip("흐름장 노이즈 크기 (작을수록 큰 물결)")] float noiseScale = 0.16f;
     [SerializeField, Tooltip("흐름장이 시간에 따라 변하는 속도")] float noiseTimeScale = 0.04f;
     [SerializeField, Tooltip("화면 전체의 완만한 흐름 방향")] Vector2 globalDrift = new Vector2(0.06f, 0.015f);
     [SerializeField, Range(0.1f, 5f), Tooltip("교란된 입자가 기본 흐름으로 돌아가는 속도 (1/초)")] float returnRate = 1.1f;
     [SerializeField, Tooltip("입자 최대 속도 (과도한 이동 방지)")] float maxSpeed = 9f;
+
+    [Header("Depth (V04: x = 가장 먼 입자, y = 가장 가까운 입자. 둘 다 1이면 끔)")]
+    [SerializeField, Tooltip("깊이에 따른 평소 밝기 배율. 크기는 sizeRange를 따른다")] Vector2 depthBrightness = new Vector2(0.4f, 1.35f);
+    [SerializeField, Tooltip("깊이에 따른 기본 흐름 속도 배율")] Vector2 depthFlow = new Vector2(0.4f, 1.5f);
 
     [Header("Even Spread (뭉친 입자를 고르게 되돌림)")]
     [SerializeField, Range(0f, 3f), Tooltip("붐비는 곳에서 한산한 곳으로 밀어 주는 세기. 0이면 끔")] float spreadStrength = 1.2f;
@@ -102,6 +106,7 @@ public class ParticleField : MonoBehaviour
     [SerializeField, Range(0f, 1f), Tooltip("개별 입자 반짝임 정도")] float twinkleAmount = 0.45f;
     [SerializeField] float twinkleSpeed = 1.2f;
     [SerializeField, Range(0f, 0.5f), Tooltip("화면 전체의 느린 호흡(밝기 변화) 정도")] float breathAmount = 0.15f;
+    [SerializeField, Tooltip("이 속도보다 빨라지면 액센트 색이 나타나기 시작")] float excitedThreshold = 0.525f;
     [SerializeField, Tooltip("이 초과 속도에서 액센트 색이 최대")] float excitedSpeed = 3.5f;
     [SerializeField, Range(0f, 2f), Tooltip("들뜬 입자의 크기 증가율")] float excitedSizeBoost = 0.7f;
 
@@ -308,13 +313,14 @@ public class ParticleField : MonoBehaviour
             // 입자마다 고정된 난수 (randomSeed 기반, 상태 저장 없음)
             uint seed = p.randomSeed;
             float h1 = Hash01(seed, 0x9E3779B1u);
-            float h2 = Hash01(seed, 0x85EBCA77u);
+            float h2 = Hash01(seed, 0x85EBCA77u); // 깊이 (0 = 멀리, 1 = 가까이). 크기, 밝기, 흐름 속도를 함께 정한다
             float h3 = Hash01(seed, 0xC2B2AE3Du);
 
             // --- F01: 노이즈 흐름장으로 복귀 ---
             // 노이즈 기울기를 90도 돌린 방향(curl)으로 흐른다 → 한곳으로 모여드는 지점이 생기지 않는다
             Vector2 flow = NoiseCurl(pos.x * noiseScale + noiseT, pos.y * noiseScale - noiseT * 0.7f)
                          * (curlScale * flowSpeed) + globalDrift;
+            flow *= Mathf.Lerp(depthFlow.x, depthFlow.y, h2);
             if (spreading)
                 flow += SampleSpread((pos.x - minX) * cellsPerX, (pos.y - minY) * cellsPerY) * spreadWeight;
             vel += (flow - vel) * returnLerp;
@@ -402,7 +408,7 @@ public class ParticleField : MonoBehaviour
             glow[i] = g;
 
             // --- 색/크기: 기본 흐름보다 빠른 입자일수록 밝게. 마우스로 빨라지면 금색, 파동으로 빨라지면 청백색 ---
-            float excess = Mathf.Sqrt(vSqr) - flowSpeed * 1.5f;
+            float excess = Mathf.Sqrt(vSqr) - excitedThreshold;
             float ex = Mathf.Clamp01(excess / excitedSpeed);
             ex = ex * ex * (3f - 2f * ex);
 
@@ -414,7 +420,7 @@ public class ParticleField : MonoBehaviour
             Color glowColor = Color.Lerp(paletteLut[(int)(h1 * (PaletteSize - 1))], waveGlowColor, waveGlowTint);
             c = Color.Lerp(c, Color.Lerp(excitedColor, glowColor, tint), ex);
             c = Color.Lerp(c, glowColor, g);
-            float brightness = Mathf.Clamp01(baseAlpha * twinkle * breath + ex * 0.45f + energy * 0.15f) + g * waveGlowPower;
+            float brightness = Mathf.Clamp01(baseAlpha * twinkle * breath * Mathf.Lerp(depthBrightness.x, depthBrightness.y, h2) + ex * 0.45f + energy * 0.15f) + g * waveGlowPower;
             c.a = brightness * invBrightness; // 렌더러에서 다시 brightnessScale이 곱해진다
 
             p.startColor = c;
